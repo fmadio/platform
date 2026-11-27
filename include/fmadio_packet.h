@@ -99,7 +99,7 @@ static void ndelay(u64 ns)
 #define FMADRING_VERSION		0x00000100			// ring version 
 #define FMADRING_MAPSIZE		(16*1024*1024)		// total size of the map file. deliberately larger than the structure size
 #define FMADRING_ENTRYSIZE		(10*1024)			// total size header and payload of each packet 
-#define FMADRING_ENTRYCNT		(1*1024)			// number of entries in the ring 
+#define FMADRING_ENTRYCNT		(1*1024)			// max entries in the ring. active depth is set at runtime via FMADPacket_OpenTx
 
 #define FMADRING_FLAG_EOF		(1<<0)				// end of file exit
 #define FMADRING_FLAG_FCSERR	(1<<1)				// packet has an FCS error 
@@ -194,8 +194,18 @@ static inline int FMADPacket_OpenTx(	int* 				pfd,
 										bool 				IsReset, 
 										const s8*		Path,
 										bool				IsFlowControl,
-										u64					TimeoutNS
+										u64					TimeoutNS,
+											u64					Depth					// ring depth, 0 = default (FMADRING_ENTRYCNT)
 ){
+	// validate the depth request up front (0 = default). this runs on both the reset
+	// and attach paths so an invalid depth is always rejected, never silently ignored.
+	if (Depth == 0)		Depth = FMADRING_ENTRYCNT;
+	if (Depth < 2 || Depth > FMADRING_ENTRYCNT || (Depth & (Depth-1)) != 0)
+	{
+		fprintf(stderr, "RING[%-50s] ERROR invalid depth %llu (must be power of 2, 2..%i)\n", Path, Depth, FMADRING_ENTRYCNT);
+		return -1;
+	}
+
 	//check ring file size is correct
 	struct stat s;
 	memset(&s, 0, sizeof(s));
@@ -254,8 +264,12 @@ static inline int FMADPacket_OpenTx(	int* 				pfd,
 		RING->Size			= sizeof(fFMADRingHeader_t);		
 		RING->SizePacket	= sizeof(fFMADRingPacket_t);		
 
-		RING->Depth			= FMADRING_ENTRYCNT;
-		RING->Mask			= FMADRING_ENTRYCNT - 1;
+		// ring depth : validated above, 0 has already been resolved to the default.
+		// the file is always sized for the full array (see the ftruncate above), a smaller
+		// depth simply uses fewer of the entries, so the ring file never has to be
+		// recreated when the depth changes.
+		RING->Depth			= Depth;
+		RING->Mask			= Depth - 1;
 
 		RING->Put			= 0;
 		RING->Get			= 0;
@@ -272,12 +286,18 @@ static inline int FMADPacket_OpenTx(	int* 				pfd,
 		RING->IsTxFlowControl	= IsFlowControl;	
 		RING->TxTimeout			= TimeoutNS;	
 	}
+	else if (Depth != RING->Depth)
+	{
+		// attaching to an existing ring : the depth cannot be changed while live
+		// (Put/Get counters are modulo Mask), the existing depth is kept
+		fprintf(stderr, "RING[%-50s] WARNING depth %llu ignored, ring already running at depth %lli\n", Path, Depth, (s64)RING->Depth);
+	}
 
 	// check everything matches 
 	assert(RING->Size 		== sizeof(fFMADRingHeader_t)); 
 	assert(RING->SizePacket	== sizeof(fFMADRingPacket_t)); 
-	assert(RING->Depth 		== FMADRING_ENTRYCNT); 
-	assert(RING->Mask		== FMADRING_ENTRYCNT - 1); 
+	assert(RING->Depth 		<= FMADRING_ENTRYCNT); 	// runtime depth may be smaller than the array
+	assert(RING->Mask		== RING->Depth - 1); 		// depth is always a power of 2
 
 	fprintf(stderr, "RING[%-50s] Put:%llx %llx %p\n", RING->Path, RING->Put, RING->Put & RING->Mask, &RING->Put);
 	fprintf(stderr, "RING[%-50s] Get:%llx %llx %p\n", RING->Path, RING->Get, RING->Get & RING->Mask, &RING->Get);
@@ -333,8 +353,8 @@ static inline int FMADPacket_OpenRx(	int* 				pfd,
 	// check everything matches 
 	assert(RING->Size 		== sizeof(fFMADRingHeader_t)); 
 	assert(RING->SizePacket	== sizeof(fFMADRingPacket_t)); 
-	assert(RING->Depth 		== FMADRING_ENTRYCNT); 
-	assert(RING->Mask		== FMADRING_ENTRYCNT - 1); 
+	assert(RING->Depth 		<= FMADRING_ENTRYCNT); 	// runtime depth may be smaller than the array
+	assert(RING->Mask		== RING->Depth - 1); 		// depth is always a power of 2
 
 	//reset get point to current write pointer 
 	RING->Get = RING->Put;
@@ -388,8 +408,8 @@ static inline int FMADPacket_OpenMon(	int* 				pfd,
 	// check everything matches 
 	assert(RING->Size 		== sizeof(fFMADRingHeader_t)); 
 	assert(RING->SizePacket	== sizeof(fFMADRingPacket_t)); 
-	assert(RING->Depth 		== FMADRING_ENTRYCNT); 
-	assert(RING->Mask		== FMADRING_ENTRYCNT - 1); 
+	assert(RING->Depth 		<= FMADRING_ENTRYCNT); 	// runtime depth may be smaller than the array
+	assert(RING->Mask		== RING->Depth - 1); 		// depth is always a power of 2
 
 	fprintf(stderr, "RING[%-50s] Status GOOD\n", Path);
 
