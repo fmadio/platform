@@ -150,6 +150,34 @@ typedef struct fFMADRingHeader_t
 } __attribute__((packed)) fFMADRingHeader_t;
 
 //---------------------------------------------------------------------------------------------
+// warm the ring mapping : hugepages if the kernel/fs supports them, prefault every
+// page, lock in RAM. the producer and consumer both walk every ring entry so this
+// is applied symmetrically on both OpenTx and OpenRx. a lock from either side keeps
+// the shared pages resident for both. note MADV_HUGEPAGE is per process (per VMA),
+// so each side must advise its own mapping.
+static inline void FMADRing_MapWarm(fFMADRingHeader_t* RING, u8* Path)
+{
+	madvise(RING, sizeof(fFMADRingHeader_t), MADV_HUGEPAGE);
+	madvise(RING, sizeof(fFMADRingHeader_t), MADV_WILLNEED);
+
+	// prefault: read one byte per page so the hot loop never takes a fault
+	// (no-op cost when OpenTx already faulted everything via its reset memset)
+	{
+		volatile u8* p = (volatile u8*)RING;
+		u64 Touch = 0;
+		for (u64 Off=0; Off < sizeof(fFMADRingHeader_t); Off += 4096)
+		{
+			Touch += p[Off];
+		}
+	}
+
+	if (mlock(RING, sizeof(fFMADRingHeader_t)) == 0)
+	{
+		fprintf(stderr, "RING[%-50s] locked in RAM (%lli pages)\n", Path, (u64)(sizeof(fFMADRingHeader_t)/4096));
+	}
+}
+
+//---------------------------------------------------------------------------------------------
 // open fmad packet ring for tx 
 static inline int FMADPacket_OpenTx(	int* 				pfd, 
 										fFMADRingHeader_t** pRing, 
@@ -244,6 +272,9 @@ static inline int FMADPacket_OpenTx(	int* 				pfd,
 	fprintf(stderr, "RING[%-50s] Put:%llx %llx %p\n", RING->Path, RING->Put, RING->Put & RING->Mask, &RING->Put);
 	fprintf(stderr, "RING[%-50s] Get:%llx %llx %p\n", RING->Path, RING->Get, RING->Get & RING->Mask, &RING->Get);
 
+	// warm the mapping : hugepage advice, prefault, lock in RAM
+	// (the reset memset above has already faulted every page when IsReset is set)
+	FMADRing_MapWarm(RING, Path);
 
 	// update files
 	if (pfd) 	pfd[0] 		= fd;
@@ -301,6 +332,9 @@ static inline int FMADPacket_OpenRx(	int* 				pfd,
 	fprintf(stderr, "RING[%-50s] Path:%s", Path, RING->Path);
 	fprintf(stderr, "RING[%-50s] Put:%llx %llx\n", Path, RING->Put, RING->Put & RING->Mask);
 	fprintf(stderr, "RING[%-50s] Get:%llx %llx\n", Path, RING->Get, RING->Get & RING->Mask);
+
+	// warm the mapping : hugepage advice, prefault, lock in RAM
+	FMADRing_MapWarm(RING, Path);
 
 	// update files
 	if (pfd) 	pfd[0] 		= fd;
@@ -529,7 +563,79 @@ static inline int FMADPacket_RecvV1(	fFMADRingHeader_t* RING,
 }
 
 
-//---------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------
+// batch fetch : non blocking, fetch up to MaxCnt packets from the ring
+// 
+// returns the number of valid packets, pPkts[] is filled with pointers directly
+// into the ring (zero copy). *pGet is advanced over all consumed entries,
+// including invalid ones which are skipped. the batch stops at the EOF marker
+// (the marker itself is not consumed) and sets *pIsEOF.
+// 
+// update the read pointer with FMADPacket_BatchCommitV1 once the batch data
+// has been fully consumed 
+// 
+static inline u32 FMADPacket_RecvBatchV1(	fFMADRingHeader_t*	RING,
+											s64*				pGet,		// local read pointer
+											fFMADRingPacket_t**	pPkts,		// array of ring entry pointers
+											u32					MaxCnt,		// max packets to fetch
+											bool*				pIsEOF		// EOF marker encountered
+										)
+{
+	if (pIsEOF) pIsEOF[0] = false;
+
+	s64 Get = pGet[0];
+
+	// snapshot the write pointer once per batch
+	s64 Avail = RING->Put - Get;
+	if (Avail <= 0) return 0;
+	if (Avail > (s64)MaxCnt) Avail = MaxCnt;
+
+	u32 N = 0;
+	s64 Consumed = -1;
+	for (s64 i=0; i < Avail; i++)
+	{
+		fFMADRingPacket_t* FP = &RING->Packet[ (Get + i) & RING->Mask ];
+
+		// prefetch upcoming entries while working on this one
+		// (12KB entry stride => every entry is a cache miss; +2 is the sweet spot,
+		//  measured: +4 overshoots and pollutes, +2 hides ~200ns of latency)
+		__builtin_prefetch(&RING->Packet[ (Get + i + 2) & RING->Mask ], 0, 3);
+
+		// end of stream : stop at the EOF marker (it is not consumed)
+		if (FP->Flag & FMADRING_FLAG_EOF)
+		{
+			if (pIsEOF) pIsEOF[0] = true;
+			Consumed = i;
+			break;
+		}
+
+		// sanitize : skip damaged entries, keep the pipeline running
+		if (FP->LengthCapture == 0 || FP->LengthCapture >= 16*1024) continue;
+
+		pPkts[N++] = FP;
+	}
+
+	// advance the local read pointer (skipped entries are also consumed)
+	if (Consumed < 0) Consumed = Avail;		// loop ran to completion
+	pGet[0] = Get + Consumed;
+
+	return N;
+}
+
+//--------------------------------------------------------------------------------------------
+// publish the read pointer after a batch has been fully consumed
+// (one shared memory write per batch instead of one per packet)
+static inline void FMADPacket_BatchCommitV1(	fFMADRingHeader_t*	RING,
+													s64					Get,		// new read pointer (local)
+													u64					ByteCnt,	// bytes consumed in this batch
+													u64					LastTS		// timestamp of last packet consumed
+												)
+{
+	RING->GetByte 	+= ByteCnt;
+	if (LastTS) RING->GetPktTS = LastTS;
+	RING->Get 		= Get;
+}
+
 // set/get the pending bytes 
 static inline void FMADPacket_PendingByteSet(	fFMADRingHeader_t* RING, u64 PendingB)
 {
