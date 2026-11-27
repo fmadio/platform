@@ -184,11 +184,12 @@ static void PrintHelp()
 int main(int argc, char* argv[])
 {
 	int CPU = -1;
-	u8* RingPath = NULL;
+	s8* RingPath = NULL;
 
 	bool EnableEOFPacket	= true; 	// send EOF packet at the end of the file
 	bool SendEOFPacket		= false; 	// send an EOF packet only 
 	u64 TxTimeoutNS 		= 30e6;		// default to 30sec timeout
+	u64 RingDepth 			= 0;			// 0 = default ring depth
 
 	for (int i = 0; i < argc; ++i)
 	{
@@ -226,6 +227,11 @@ int main(int argc, char* argv[])
 			EnableEOFPacket = false;
 		}
 		// send an EOF only 
+		else if (strcmp(argv[i], "--depth") == 0)
+		{
+			RingDepth = strtoull(argv[i + 1], 0, 0);
+			i += 1;
+		}
 		else if (strcmp(argv[i], "--send-eof") == 0)
 		{
 			fprintf(stderr, "Send EOF packet only\n");
@@ -262,7 +268,7 @@ int main(int argc, char* argv[])
 		// open the ring
 		int PFD;
 		fFMADRingHeader_t* Ring;
-		int Result = FMADPacket_OpenTx(&PFD, &Ring, false, RingPath, false, TxTimeoutNS);
+		int Result = FMADPacket_OpenTx(&PFD, &Ring, false, RingPath, false, TxTimeoutNS, RingDepth);
 		if (Result < 0) return 3;
 
 		// send eof
@@ -281,7 +287,7 @@ int main(int argc, char* argv[])
 	int PFD = -1;
 	fFMADRingHeader_t* Ring = NULL;
 	
-	int Result = FMADPacket_OpenTx(&PFD, &Ring, false, RingPath, false, TxTimeoutNS);
+	int Result = FMADPacket_OpenTx(&PFD, &Ring, false, RingPath, false, TxTimeoutNS, RingDepth);
 	if (Result < 0) return 3;
 
 	u64 TotalPkt 	= 0;
