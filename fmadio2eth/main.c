@@ -107,7 +107,7 @@ static void PrintStats(Stats_t* Stats)
 int main(int argc, char* argv[])
 {
 	int CPU = -1;
-	u8* RingPath = NULL;
+	s8* RingPath = NULL;
 	u8* IFace = NULL;
 	bool NoSleep = false;
 
