@@ -29,7 +29,7 @@
 //------------------------------------------------------------------------------
 
 static bool					s_IsRING	= false;			// shm ring format
-static u8*					s_RINGPath	= NULL;				// path to shm file
+static s8*					s_RINGPath	= NULL;				// path to shm file
 static int					s_RINGfd;						// ring file handle
 static fFMADRingHeader_t*	s_RING		= NULL;  			// mapping
 static bool					s_NoSleep	= false;			// by default dont use the busy/poll
